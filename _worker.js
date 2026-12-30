@@ -308,6 +308,10 @@ function buildClashYaml(addressList, options) {
 		nodes.push(proxy);
 	}
 
+	return renderClashYaml(nodes);
+}
+
+function renderClashYaml(nodes) {
 	const nodeNames = nodes.map(node => node.name);
 	const lines = [
 		'mixed-port: 7890',
@@ -358,6 +362,172 @@ function buildClashYaml(addressList, options) {
 	lines.push(`  - ${yamlQuote('MATCH,自动选择')}`);
 
 	return { yaml: lines.join('\n') + '\n', count: nodes.length };
+}
+
+const ALLOWED_REMOTE_SUBSCRIPTION_HOSTS = new Set(['heierding.cc.cd']);
+
+function decodeBase64Subscription(content) {
+	const trimmed = String(content || '').trim();
+	if (/^[a-z][a-z0-9+.-]*:\/\//im.test(trimmed)) return trimmed;
+
+	const compact = trimmed.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+	if (!compact || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) return trimmed;
+	try {
+		const padded = compact + '='.repeat((4 - compact.length % 4) % 4);
+		const binary = atob(padded);
+		const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+		const decoded = new TextDecoder().decode(bytes).trim();
+		return decoded || trimmed;
+	} catch {
+		return trimmed;
+	}
+}
+
+function parseVlessSubscription(content) {
+	const decoded = decodeBase64Subscription(content);
+	const uriLines = decoded.split(/\r?\n/).map(line => line.trim()).filter(line => /^[a-z][a-z0-9+.-]*:\/\//i.test(line));
+	const unsupported = uriLines.filter(line => !/^vless:\/\//i.test(line));
+	if (unsupported.length > 0) throw new Error('unsupported-protocol');
+
+	const nodes = [];
+	const nameCounts = new Map();
+	for (const line of uriLines) {
+		let parsed;
+		try {
+			parsed = new URL(line);
+		} catch {
+			continue;
+		}
+		const uuid = decodeURIComponent(parsed.username);
+		const server = parsed.hostname.replace(/^\[|\]$/g, '');
+		const port = Number(parsed.port || 443);
+		const params = parsed.searchParams;
+		const security = (params.get('security') || 'none').toLowerCase();
+		const network = (params.get('type') || 'tcp').toLowerCase();
+		if (!uuid || !server || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+		if (security === 'reality' || !['tls', 'none'].includes(security)) throw new Error('unsupported-security');
+		if (!['ws', 'tcp'].includes(network)) throw new Error('unsupported-network');
+
+		let name = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : server;
+		if (!name) name = server;
+		const nameCount = (nameCounts.get(name) || 0) + 1;
+		nameCounts.set(name, nameCount);
+		if (nameCount > 1) name = `${name}-${nameCount}`;
+
+		const proxy = {
+			name,
+			type: 'vless',
+			server,
+			port,
+			uuid,
+			udp: true,
+			tls: security === 'tls',
+			network,
+		};
+		const sni = params.get('sni') || params.get('servername');
+		if (sni) proxy.servername = sni;
+		const fingerprint = params.get('fp');
+		if (fingerprint) proxy['client-fingerprint'] = fingerprint;
+		const insecure = params.get('allowInsecure') === '1' || params.get('scv') === 'true';
+		if (insecure) proxy['skip-cert-verify'] = true;
+		const alpn = (params.get('alpn') || '').split(',').map(item => item.trim()).filter(Boolean);
+		if (alpn.length) proxy.alpn = alpn;
+		if (network === 'ws') {
+			proxy['ws-opts'] = {
+				path: params.get('path') || '/',
+				headers: { Host: params.get('host') || server },
+			};
+		}
+		nodes.push(proxy);
+	}
+	if (nodes.length === 0) throw new Error('no-vless-nodes');
+	return renderClashYaml(nodes);
+}
+
+async function readLimitedResponseText(response, limitBytes = 1048576) {
+	const declaredLength = Number(response.headers.get('content-length'));
+	if (Number.isFinite(declaredLength) && declaredLength > limitBytes) throw new Error('source-too-large');
+	const reader = response.body?.getReader();
+	if (!reader) {
+		const bytes = new Uint8Array(await response.arrayBuffer());
+		if (bytes.length > limitBytes) throw new Error('source-too-large');
+		return new TextDecoder().decode(bytes);
+	}
+	const chunks = [];
+	let totalBytes = 0;
+	while (true) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		totalBytes += value.length;
+		if (totalBytes > limitBytes) {
+			await reader.cancel();
+			throw new Error('source-too-large');
+		}
+		chunks.push(value);
+	}
+	const bytes = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return new TextDecoder().decode(bytes);
+}
+
+function isAllowedRemoteSource(url) {
+	return url.protocol === 'https:'
+		&& ALLOWED_REMOTE_SUBSCRIPTION_HOSTS.has(url.hostname.toLowerCase())
+		&& !url.username
+		&& !url.password
+		&& (!url.port || url.port === '443');
+}
+
+async function remoteSubscriptionResponse(sourceValue) {
+	let sourceUrl;
+	try {
+		sourceUrl = new URL(sourceValue);
+	} catch {
+		return new Response('上游订阅地址格式无效。', { status: 400, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+	}
+	if (!isAllowedRemoteSource(sourceUrl)) {
+		return new Response('该上游域名未加入允许列表。', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+	}
+
+	try {
+		let response = await fetch(sourceUrl.href, {
+			headers: { Accept: 'text/plain, application/octet-stream;q=0.9, */*;q=0.1' },
+			redirect: 'manual',
+		});
+		if (response.status >= 300 && response.status < 400) {
+			const location = response.headers.get('location');
+			if (!location) throw new Error('redirect-without-location');
+			const redirectedUrl = new URL(location, sourceUrl);
+			if (!isAllowedRemoteSource(redirectedUrl)) throw new Error('redirect-not-allowed');
+			response = await fetch(redirectedUrl.href, {
+				headers: { Accept: 'text/plain, application/octet-stream;q=0.9, */*;q=0.1' },
+				redirect: 'manual',
+			});
+		}
+		if (!response.ok) throw new Error('source-fetch-failed');
+		const content = await readLimitedResponseText(response);
+		const result = parseVlessSubscription(content);
+		return new Response(result.yaml, {
+			headers: {
+				'content-type': 'application/yaml; charset=utf-8',
+				'Profile-Update-Interval': '60',
+				'Cache-Control': 'no-store',
+			},
+		});
+	} catch (error) {
+		const message = error.message === 'source-too-large'
+			? '上游订阅超过 1 MiB 限制。'
+			: error.message.startsWith('unsupported-')
+				? '目前只支持 VLESS TLS/WS 或 TCP 订阅，暂不支持 Reality、VMess、Trojan 或其他传输。'
+				: error.message === 'no-vless-nodes'
+					? '上游订阅里没有可转换的 VLESS 节点。'
+					: '读取或转换上游订阅失败，请检查来源和格式。';
+		return new Response(message, { status: 502, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+	}
 }
 
 async function sendMessage(type, ip, add_data = "") {
@@ -1001,13 +1171,33 @@ async function subHtml(request) {
 						}
 						
 						let uuidType = 'uuid';
-						const 是特洛伊 = link.startsWith(atob(atob('ZEhKdmFtRnVPaTh2')));
+						const normalizedLink = link.trim();
+						const 是特洛伊 = normalizedLink.startsWith(atob(atob('ZEhKdmFtRnVPaTh2')));
 						if (是特洛伊) uuidType = 'password';
 						let subLink = '';
 						try {
-							const isVMess = link.startsWith('vmess://');
-							if (isVMess){
-								const vmessLink = link.split('vmess://')[1];
+							const isHttpSubscription = /^https?:\/\//i.test(normalizedLink);
+							const isVMess = normalizedLink.startsWith('vmess://');
+							if (isHttpSubscription) {
+								const inputUrl = new URL(normalizedLink);
+								if (inputUrl.protocol !== 'https:') {
+									alert('订阅地址必须使用 HTTPS');
+									return;
+								}
+								if (inputUrl.hostname === window.location.hostname) {
+									inputUrl.searchParams.set('format', 'clash');
+									subLink = inputUrl.href;
+								} else if (inputUrl.hostname.toLowerCase() === 'heierding.cc.cd') {
+									const workerUrl = new URL('/sub', window.location.origin);
+									workerUrl.searchParams.set('source', inputUrl.href);
+									workerUrl.searchParams.set('format', 'clash');
+									subLink = workerUrl.href;
+								} else {
+									alert('该上游域名未加入允许列表');
+									return;
+								}
+							} else if (isVMess){
+								const vmessLink = normalizedLink.split('vmess://')[1];
 								const vmessJson = JSON.parse(atob(vmessLink));
 								
 								const host = vmessJson.host;
@@ -1022,11 +1212,13 @@ async function subHtml(request) {
 								
 								subLink = \`https://\${domain}/sub?host=\${host}&uuid=\${uuid}&path=\${encodeURIComponent(path)}&sni=\${sni}&type=\${type}&alpn=\${encodeURIComponent(alpn)}&alterid=\${alterId}&security=\${security}\`;
 							} else {
-								const uuid = link.split("//")[1].split("@")[0];
-								const search = link.split("?")[1].split("#")[0];
+								const uuid = normalizedLink.split("//")[1].split("@")[0];
+								const search = normalizedLink.split("?")[1].split("#")[0];
 								const domain = window.location.hostname;
 								
-								subLink = \`https://\${domain}/sub?\${uuidType}=\${uuid}&\${search}\`;
+								// 本地 Clash YAML 目前支持 VLESS；Trojan 保持原订阅格式。
+								const clashFormat = 是特洛伊 ? '' : '&format=clash';
+								subLink = \`https://\${domain}/sub?\${uuidType}=\${uuid}&\${search}\${clashFormat}\`;
 							}
 							document.getElementById('result').value = subLink;
 	
@@ -1087,6 +1279,10 @@ export default {
 		const userAgent = userAgentHeader ? userAgentHeader.toLowerCase() : "null";
 		const url = new URL(request.url);
 		const format = url.searchParams.get('format') ? url.searchParams.get('format').toLowerCase() : "null";
+		const remoteSource = url.searchParams.get('source');
+		if (url.pathname === '/sub' && format === 'clash' && remoteSource) {
+			return remoteSubscriptionResponse(remoteSource);
+		}
 		let host = "";
 		let uuid = "";
 		let path = "";
