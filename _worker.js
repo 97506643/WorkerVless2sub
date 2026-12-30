@@ -371,8 +371,6 @@ function renderClashYaml(nodes) {
 	return { yaml: lines.join('\n') + '\n', count: renderNodes.length, nodes: renderNodes };
 }
 
-const ALLOWED_REMOTE_SUBSCRIPTION_HOSTS = new Set(['heierding.cc.cd']);
-
 function decodeBase64Subscription(content) {
 	const trimmed = String(content || '').trim();
 	if (/^[a-z][a-z0-9+.-]*:\/\//im.test(trimmed)) return trimmed;
@@ -481,12 +479,15 @@ async function readLimitedResponseText(response, limitBytes = 1048576) {
 	return new TextDecoder().decode(bytes);
 }
 
-function isAllowedRemoteSource(url) {
-	return url.protocol === 'https:'
-		&& ALLOWED_REMOTE_SUBSCRIPTION_HOSTS.has(url.hostname.toLowerCase())
-		&& !url.username
-		&& !url.password
-		&& (!url.port || url.port === '443');
+function isSafePublicHttpsSource(url) {
+	if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443')) return false;
+	const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+	if (!hostname || hostname === 'localhost' || !hostname.includes('.')) return false;
+	// Disallow IP literals and reserved/local DNS suffixes. Public DNS names are allowed.
+	if (hostname.startsWith('[') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) return false;
+	if (/(^|\.)(localhost|local|internal|home|lan|test|invalid|example)$/.test(hostname)) return false;
+	if (!hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return false;
+	return true;
 }
 
 async function buildWorkerCandidateClash(env) {
@@ -539,31 +540,34 @@ function mergeClashResults(...results) {
 	return renderClashYaml(mergedNodes);
 }
 
-async function remoteSubscriptionResponse(sourceValue, env = {}) {
+async function remoteSubscriptionResponse(sourceValue, env = {}, workerOrigin = '') {
 	let sourceUrl;
 	try {
 		sourceUrl = new URL(sourceValue);
 	} catch {
 		return new Response('上游订阅地址格式无效。', { status: 400, headers: { 'content-type': 'text/plain; charset=utf-8' } });
 	}
-	if (!isAllowedRemoteSource(sourceUrl)) {
-		return new Response('该上游域名未加入允许列表。', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+	if (!isSafePublicHttpsSource(sourceUrl)) {
+		return new Response('上游必须是公网域名的 HTTPS 地址；不允许本机/IP 地址、非 443 端口或内网域名。', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+	}
+	if (workerOrigin && sourceUrl.origin === workerOrigin) {
+		return new Response('上游不能指向当前 Worker；请填原始订阅服务地址。', { status: 400, headers: { 'content-type': 'text/plain; charset=utf-8' } });
 	}
 
 	try {
-		let response = await fetch(sourceUrl.href, {
-			headers: { Accept: 'text/plain, application/octet-stream;q=0.9, */*;q=0.1' },
-			redirect: 'manual',
-		});
-		if (response.status >= 300 && response.status < 400) {
-			const location = response.headers.get('location');
-			if (!location) throw new Error('redirect-without-location');
-			const redirectedUrl = new URL(location, sourceUrl);
-			if (!isAllowedRemoteSource(redirectedUrl)) throw new Error('redirect-not-allowed');
-			response = await fetch(redirectedUrl.href, {
+		let fetchUrl = sourceUrl;
+		let response;
+		for (let redirects = 0; redirects <= 5; redirects++) {
+			response = await fetch(fetchUrl.href, {
 				headers: { Accept: 'text/plain, application/octet-stream;q=0.9, */*;q=0.1' },
 				redirect: 'manual',
 			});
+			if (!(response.status >= 300 && response.status < 400)) break;
+			const location = response.headers.get('location');
+			if (!location || redirects === 5) throw new Error('redirect-limit');
+			fetchUrl = new URL(location, fetchUrl);
+			if (!isSafePublicHttpsSource(fetchUrl)) throw new Error('redirect-not-allowed');
+			if (workerOrigin && fetchUrl.origin === workerOrigin) throw new Error('redirect-not-allowed');
 		}
 		if (!response.ok) throw new Error('source-fetch-failed');
 		const content = await readLimitedResponseText(response);
@@ -1246,14 +1250,11 @@ async function subHtml(request) {
 								if (inputUrl.hostname === window.location.hostname) {
 									inputUrl.searchParams.set('format', 'clash');
 									subLink = inputUrl.href;
-								} else if (inputUrl.hostname.toLowerCase() === 'heierding.cc.cd') {
+								} else {
 									const workerUrl = new URL('/sub', window.location.origin);
 									workerUrl.searchParams.set('source', inputUrl.href);
 									workerUrl.searchParams.set('format', 'clash');
 									subLink = workerUrl.href;
-								} else {
-									alert('该上游域名未加入允许列表');
-									return;
 								}
 							} else if (isVMess){
 								const vmessLink = normalizedLink.split('vmess://')[1];
@@ -1383,7 +1384,7 @@ export default {
 			&& 快速订阅访问入口.some(token => url.pathname === `/${token}`);
 		const configuredRemoteSource = isQuickTokenRequest ? env.CLASHSOURCE : '';
 		if (format === 'clash' && ((url.pathname === '/sub' && remoteSource) || configuredRemoteSource)) {
-			return remoteSubscriptionResponse(remoteSource || configuredRemoteSource, env);
+			return remoteSubscriptionResponse(remoteSource || configuredRemoteSource, env, url.origin);
 		}
 
 		if (socks5DataURL) {
