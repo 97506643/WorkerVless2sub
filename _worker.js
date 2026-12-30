@@ -312,7 +312,14 @@ function buildClashYaml(addressList, options) {
 }
 
 function renderClashYaml(nodes) {
-	const nodeNames = nodes.map(node => node.name);
+	const nameCounts = new Map();
+	const renderNodes = nodes.map(node => {
+		const baseName = String(node.name || node.server || 'VLESS');
+		const nameCount = (nameCounts.get(baseName) || 0) + 1;
+		nameCounts.set(baseName, nameCount);
+		return { ...node, name: nameCount > 1 ? `${baseName}-${nameCount}` : baseName };
+	});
+	const nodeNames = renderNodes.map(node => node.name);
 	const lines = [
 		'mixed-port: 7890',
 		'allow-lan: false',
@@ -321,10 +328,10 @@ function renderClashYaml(nodes) {
 		'proxies:',
 	];
 
-	if (nodes.length === 0) {
+	if (renderNodes.length === 0) {
 		lines.push('  []');
 	} else {
-		for (const node of nodes) {
+		for (const node of renderNodes) {
 			lines.push(`  - name: ${yamlQuote(node.name)}`);
 			lines.push(`    type: ${node.type}`);
 			lines.push(`    server: ${yamlQuote(node.server)}`);
@@ -361,7 +368,7 @@ function renderClashYaml(nodes) {
 	lines.push('rules:');
 	lines.push(`  - ${yamlQuote('MATCH,自动选择')}`);
 
-	return { yaml: lines.join('\n') + '\n', count: nodes.length };
+	return { yaml: lines.join('\n') + '\n', count: renderNodes.length, nodes: renderNodes };
 }
 
 const ALLOWED_REMOTE_SUBSCRIPTION_HOSTS = new Set(['heierding.cc.cd']);
@@ -482,7 +489,57 @@ function isAllowedRemoteSource(url) {
 		&& (!url.port || url.port === '443');
 }
 
-async function remoteSubscriptionResponse(sourceValue) {
+async function buildWorkerCandidateClash(env) {
+	const apiAddresses = await 整理优选列表(addressesapi);
+	const csvAddresses = await 整理测速结果('TRUE');
+	const candidateAddresses = Array.from(new Set(
+		addresses.concat(apiAddresses, csvAddresses).filter(item => item && item.trim()),
+	));
+	const hosts = env.HOST ? await 整理(env.HOST) : [];
+	const host = hosts[0] || '';
+	const uuid = env.UUID || '';
+	if (!host || !uuid || candidateAddresses.length === 0) return renderClashYaml([]);
+	const pathValue = env.PATH || '/?ed=2560';
+	const nodePath = pathValue.startsWith('/') ? pathValue : `/${pathValue}`;
+	const noTLS = env.NOTLS || (host.toLowerCase().includes('notls') || host.toLowerCase().includes('worker') || host.toLowerCase().includes('trycloudflare') ? 'true' : 'false');
+	return buildClashYaml(candidateAddresses, {
+		host,
+		uuid,
+		path: nodePath,
+		sni: env.SNI || host,
+		type: env.TYPE || 'ws',
+		scv: env.SCV || 'false',
+		alpn: env.ALPN || '',
+		noTLS,
+		endPS: env.PS || '',
+		fingerprint: 'chrome',
+	});
+}
+
+function mergeClashResults(...results) {
+	const mergedNodes = [];
+	const seen = new Set();
+	for (const result of results) {
+		for (const node of result?.nodes || []) {
+			const identity = JSON.stringify({
+				type: node.type,
+				server: node.server,
+				port: node.port,
+				uuid: node.uuid,
+				network: node.network,
+				servername: node.servername || '',
+				ws: node['ws-opts'] || null,
+			});
+			if (!seen.has(identity)) {
+				seen.add(identity);
+				mergedNodes.push(node);
+			}
+		}
+	}
+	return renderClashYaml(mergedNodes);
+}
+
+async function remoteSubscriptionResponse(sourceValue, env = {}) {
 	let sourceUrl;
 	try {
 		sourceUrl = new URL(sourceValue);
@@ -510,7 +567,9 @@ async function remoteSubscriptionResponse(sourceValue) {
 		}
 		if (!response.ok) throw new Error('source-fetch-failed');
 		const content = await readLimitedResponseText(response);
-		const result = parseVlessSubscription(content);
+		const upstreamResult = parseVlessSubscription(content);
+		const workerResult = await buildWorkerCandidateClash(env);
+		const result = mergeClashResults(upstreamResult, workerResult);
 		return new Response(result.yaml, {
 			headers: {
 				'content-type': 'application/yaml; charset=utf-8',
@@ -1280,9 +1339,6 @@ export default {
 		const url = new URL(request.url);
 		const format = url.searchParams.get('format') ? url.searchParams.get('format').toLowerCase() : "null";
 		const remoteSource = url.searchParams.get('source');
-		if (url.pathname === '/sub' && format === 'clash' && remoteSource) {
-			return remoteSubscriptionResponse(remoteSource);
-		}
 		let host = "";
 		let uuid = "";
 		let path = "";
@@ -1322,6 +1378,13 @@ export default {
 		if (env.ADDCSV) addressescsv = await 整理(env.ADDCSV);
 		DLS = Number(env.DLS) || DLS;
 		remarkIndex = Number(env.CSVREMARK) || remarkIndex;
+
+		const isQuickTokenRequest = 快速订阅访问入口.length > 0
+			&& 快速订阅访问入口.some(token => url.pathname === `/${token}`);
+		const configuredRemoteSource = isQuickTokenRequest ? env.CLASHSOURCE : '';
+		if (format === 'clash' && ((url.pathname === '/sub' && remoteSource) || configuredRemoteSource)) {
+			return remoteSubscriptionResponse(remoteSource || configuredRemoteSource, env);
+		}
 
 		if (socks5DataURL) {
 			try {
