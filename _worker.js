@@ -220,6 +220,146 @@ async function 整理(内容) {
 	return 地址数组;
 }
 
+// JSON 双引号字符串同时也是合法的 YAML 双引号标量，
+// 用它统一转义节点名称、域名、路径等外部输入，避免 YAML 结构被输入内容破坏。
+function yamlQuote(value) {
+	return JSON.stringify(String(value ?? ''));
+}
+
+function parseClashAddress(rawAddress) {
+	const raw = String(rawAddress || '').trim();
+	if (!raw) return null;
+
+	let endpoint = raw;
+	let remark = '';
+	const hashIndex = raw.indexOf('#');
+	if (hashIndex >= 0) {
+		endpoint = raw.slice(0, hashIndex);
+		remark = raw.slice(hashIndex + 1);
+	}
+
+	let server = endpoint;
+	let port = 443;
+	if (endpoint.startsWith('[')) {
+		const closingBracket = endpoint.indexOf(']');
+		if (closingBracket <= 1) return null;
+		server = endpoint.slice(1, closingBracket);
+		const portText = endpoint.slice(closingBracket + 1);
+		if (portText.startsWith(':') && /^\d+$/.test(portText.slice(1))) {
+			port = Number(portText.slice(1));
+		}
+	} else {
+		const lastColon = endpoint.lastIndexOf(':');
+		// 只有非 IPv6 的 server:port 形式才把最后一段当作端口。
+		if (lastColon > 0 && endpoint.indexOf(':') === lastColon && /^\d+$/.test(endpoint.slice(lastColon + 1))) {
+			server = endpoint.slice(0, lastColon);
+			port = Number(endpoint.slice(lastColon + 1));
+		}
+	}
+
+	if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+	return { server, port, remark: remark || endpoint };
+}
+
+function buildClashYaml(addressList, options) {
+	const nodes = [];
+	const names = new Map();
+	const network = String(options.type || 'ws').toLowerCase();
+	const basePath = options.path || '/';
+	const baseHost = options.host || '';
+	const baseSni = options.sni || baseHost;
+	const alpn = String(options.alpn || '')
+		.split(',')
+		.map(item => item.trim())
+		.filter(Boolean);
+
+	for (const rawAddress of addressList) {
+		const parsed = parseClashAddress(rawAddress);
+		if (!parsed) continue;
+
+		let name = `${parsed.remark}${options.endPS || ''}`;
+		const nameCount = (names.get(name) || 0) + 1;
+		names.set(name, nameCount);
+		if (nameCount > 1) name = `${name}-${nameCount}`;
+
+		const proxy = {
+			name,
+			type: 'vless',
+			server: parsed.server,
+			port: parsed.port,
+			uuid: options.uuid,
+			udp: true,
+			tls: options.noTLS !== 'true',
+			servername: baseSni,
+			network,
+		};
+
+		if (options.fingerprint) proxy['client-fingerprint'] = options.fingerprint;
+		if (options.scv === 'true') proxy['skip-cert-verify'] = true;
+		if (alpn.length > 0) proxy.alpn = alpn;
+
+		if (network === 'ws') {
+			proxy['ws-opts'] = {
+				path: basePath,
+				headers: { Host: baseHost },
+			};
+		}
+
+		nodes.push(proxy);
+	}
+
+	const nodeNames = nodes.map(node => node.name);
+	const lines = [
+		'mixed-port: 7890',
+		'allow-lan: false',
+		'mode: rule',
+		'log-level: info',
+		'proxies:',
+	];
+
+	if (nodes.length === 0) {
+		lines.push('  []');
+	} else {
+		for (const node of nodes) {
+			lines.push(`  - name: ${yamlQuote(node.name)}`);
+			lines.push(`    type: ${node.type}`);
+			lines.push(`    server: ${yamlQuote(node.server)}`);
+			lines.push(`    port: ${node.port}`);
+			lines.push(`    uuid: ${yamlQuote(node.uuid)}`);
+			lines.push(`    udp: ${node.udp}`);
+			lines.push(`    tls: ${node.tls}`);
+			lines.push(`    servername: ${yamlQuote(node.servername)}`);
+			if (node['client-fingerprint']) lines.push(`    client-fingerprint: ${yamlQuote(node['client-fingerprint'])}`);
+			if (node['skip-cert-verify'] !== undefined) lines.push(`    skip-cert-verify: ${node['skip-cert-verify']}`);
+			if (node.alpn) {
+				lines.push('    alpn:');
+				for (const item of node.alpn) lines.push(`      - ${yamlQuote(item)}`);
+			}
+			lines.push(`    network: ${yamlQuote(node.network)}`);
+			if (node['ws-opts']) {
+				lines.push('    ws-opts:');
+				lines.push(`      path: ${yamlQuote(node['ws-opts'].path)}`);
+				lines.push('      headers:');
+				lines.push(`        Host: ${yamlQuote(node['ws-opts'].headers.Host)}`);
+			}
+		}
+	}
+
+	lines.push('proxy-groups:');
+	lines.push(`  - name: ${yamlQuote('自动选择')}`);
+	lines.push('    type: select');
+	lines.push('    proxies:');
+	if (nodeNames.length === 0) {
+		lines.push('      []');
+	} else {
+		for (const nodeName of nodeNames) lines.push(`      - ${yamlQuote(nodeName)}`);
+	}
+	lines.push('rules:');
+	lines.push(`  - ${yamlQuote('MATCH,自动选择')}`);
+
+	return { yaml: lines.join('\n') + '\n', count: nodes.length };
+}
+
 async function sendMessage(type, ip, add_data = "") {
 	if (!BotToken || !ChatID) return;
 
@@ -1142,6 +1282,10 @@ export default {
 		noTLS = env.NOTLS || noTLS;
 		let subConverterUrl = generateFakeInfo(url.href, uuid, host);
 		const isSubConverterRequest = request.headers.get('subconverter-request') || request.headers.get('subconverter-version') || userAgent.includes('subconverter');
+		const localClashRequested = (format === 'clash' || userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo'))
+			&& !isSubConverterRequest
+			&& !userAgent.includes('nekobox')
+			&& !userAgent.includes('cf-workers-sub');
 		if (isSubConverterRequest) alpn = '';
 		if (!isSubConverterRequest && MamaJustKilledAMan.some(PutAGunAgainstHisHeadPulledMyTriggerNowHesDead => userAgent.includes(PutAGunAgainstHisHeadPulledMyTriggerNowHesDead)) && MamaJustKilledAMan.length > 0) {
 			const envKey = env.URL302 ? 'URL302' : (env.URL ? 'URL' : null);
@@ -1158,7 +1302,7 @@ export default {
 				return envKey === 'URL302' ? Response.redirect(URL, 302) : fetch(new Request(URL, request));
 			}
 			return await subHtml(request);
-		} else if ((userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || (format === 'clash' && !isSubConverterRequest)) && !userAgent.includes('nekobox') && !userAgent.includes('cf-workers-sub')) {
+		} else if (!localClashRequested && (userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || (format === 'clash' && !isSubConverterRequest)) && !userAgent.includes('nekobox') && !userAgent.includes('cf-workers-sub')) {
 			subConverterUrl = `${subProtocol}://${subConverter}/sub?target=clash&url=${encodeURIComponent(subConverterUrl)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=${scv}&fdn=false&sort=false&new_name=true`;
 		} else if ((userAgent.includes('sing-box') || userAgent.includes('singbox') || (format === 'singbox' && !isSubConverterRequest)) && !userAgent.includes('cf-workers-sub')) {
 			if (协议类型 == 'VMess' && url.href.includes('path=')) {
@@ -1197,6 +1341,41 @@ export default {
 			const newAddressesapi = await 整理优选列表(addressesapi);
 			const newAddressescsv = await 整理测速结果('TRUE');
 			const uniqueAddresses = Array.from(new Set(addresses.concat(newAddressesapi, newAddressescsv).filter(item => item && item.trim())));
+
+			// FlClash/Mihomo 可以直接读取本地生成的 YAML；不要把包含 UUID 的
+			// 订阅内容再发送给默认的第三方 subconverter。
+			if (localClashRequested) {
+				if (协议类型 !== 'VLESS') {
+					return new Response('本地 Clash YAML 输出目前只支持 VLESS 节点。', {
+						status: 415,
+						headers: { 'content-type': 'text/plain; charset=utf-8' },
+					});
+				}
+
+				const clashResult = buildClashYaml(uniqueAddresses, {
+					host,
+					uuid,
+					path,
+					sni,
+					type,
+					scv,
+					alpn,
+					noTLS,
+					endPS: EndPS,
+					fingerprint: url.searchParams.get('fp') || 'chrome',
+				});
+
+				if (clashResult.count === 0) {
+					return new Response('没有可用的 TLS 优选地址，请检查 ADDAPI 或候选源。', {
+						status: 502,
+						headers: { 'content-type': 'text/plain; charset=utf-8' },
+					});
+				}
+
+				const clashHeaders = new Headers(responseHeaders);
+				clashHeaders.set('content-type', 'application/yaml; charset=utf-8');
+				return new Response(clashResult.yaml, { headers: clashHeaders });
+			}
 
 			let notlsresponseBody;
 			if ((noTLS == 'true' && 协议类型 == atob(`\u0056\u006b\u0078\u0046\u0055\u0031\u004d\u003d`)) || 协议类型 == 'VMess') {
